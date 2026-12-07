@@ -110,7 +110,7 @@ def _mul(scalar, point):
 
 
 def _on_curve(point):
-    if point is None or len(point) != 2:
+    if not isinstance(point, (tuple, list)) or len(point) != 2:
         return False
     x, y = point
     if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, int) or not isinstance(y, int):
@@ -151,8 +151,8 @@ def derive_nonce(secret, message):
     if MESSAGE.match(text) is None:
         _fail()
     seed = secret.to_bytes(32, "big")
-    material = hmac.new(seed, b"ecdsa-nonce", hashlib.sha256).hexdigest()
-    return 1 + int(material, 16) % (N - 1)
+    material = hmac.new(seed, b"ecdsa-nonce|" + text.encode("ascii"), hashlib.sha256).digest()
+    return 1 + int.from_bytes(material, "big") % (N - 1)
 
 
 def public_key(secret):
@@ -185,6 +185,8 @@ def sign(params, secret, message, k=None):
     s = (pow(nonce, -1, N) * (z + r * secret)) % N
     if s == 0:
         _fail()
+    if s > HALF:
+        s = N - s
     return {"r": r, "s": s}
 
 
@@ -195,7 +197,7 @@ def verify(params, public, message, signature):
     text = _text(message, 64)
     if MESSAGE.match(text) is None:
         _fail()
-    if public is None:
+    if not _on_curve(public):
         _fail()
     item = _exact(signature, ("r", "s"))
     r = item["r"]
@@ -203,6 +205,8 @@ def verify(params, public, message, signature):
     if isinstance(r, bool) or isinstance(s, bool) or not isinstance(r, int) or not isinstance(s, int):
         _fail()
     if not (1 <= r < N and 1 <= s < N):
+        return False
+    if params.get("low_s", True) and s > HALF:
         return False
     z = _digest(text)
     inverse = pow(s, -1, N)
@@ -229,10 +233,12 @@ def guard_sign(params, secret, message, state, k=None):
     mark = _digest(text)
     if not verify(params, public_key(secret), text, signature):
         return _skip("verify", "signature")
-    used = {}
+    used = dict(state["used"])
     events = list(state["events"])
+    if len(events) >= params["max_signatures"]:
+        return _skip("guard", "limit")
     key = format(signature["r"], "064x")
-    if key in used:
+    if key in used and used[key] != mark:
         return _skip("guard", "nonce_reuse")
     used[key] = mark
     events.append({"r": key, "message": hex(mark)})
@@ -259,13 +265,13 @@ def recover_secret(params, first, second):
     two = _text(right["message"], 64)
     if one == two:
         _fail()
-    if left["r"] != right["r"]:
+    if left["r"] != right["r"] or left["s"] == right["s"]:
         _fail()
     for item in (left, right):
-        if not (1 <= item["s"] < N):
+        if isinstance(item["s"], bool) or not isinstance(item["s"], int) or not (1 <= item["s"] < N):
             _fail()
     r = left["r"]
-    if not (1 <= r < N):
+    if isinstance(r, bool) or not isinstance(r, int) or not (1 <= r < N):
         _fail()
     z1 = _digest(one)
     z2 = _digest(two)
@@ -277,28 +283,43 @@ def recover_secret(params, first, second):
         nonce = (z1 - z2) * pow((s1 - s2) % N, -1, N) % N
         if nonce == 0:
             continue
-        secret = (z1 - s1 * nonce) * pow(r, -1, N) % N
-        if not 1 <= secret < N:
-            continue
         point = _mul(nonce, G)
         if point is None or point[0] % N != r:
             continue
+        secret = (s1 * nonce - z1) * pow(r, -1, N) % N
+        if not 1 <= secret < N:
+            continue
         return secret
     _fail()
+
+
+def _validate(params, secret):
+    """Validate the compiled params document and the private scalar."""
+    if params.get("state") != "parsed":
+        _fail()
+    _int(secret, 1, N - 1)
+    curve = params.get("curve")
+    limit = params.get("max_signatures")
+    if curve not in CURVES:
+        _fail()
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_SIGNATURES:
+        _fail()
+    if not isinstance(params.get("low_s"), bool):
+        _fail()
 
 
 def run_signer(document, secret, messages):
     """Drive params, nonce, sign, verify, guard and audit for each message."""
     try:
         params = compile_params(document)
-        _int(secret, 1, N - 1)
+        _validate(params, secret)
         batch = list(messages)
-        if not 1 <= len(batch) <= MAX_SIGNATURES:
+        if not batch:
             _fail()
     except (ValueError, TypeError):
         return _rejected("params", "malformed_params")
+    state = {"used": {}, "events": []}
     for message in batch:
-        state = {"used": {}, "events": []}
         try:
             result = guard_sign(params, secret, message, state)
         except (ValueError, TypeError, KeyError):
@@ -318,7 +339,7 @@ def _audit(params, state):
         return params
     if not isinstance(state, dict) or set(state) != {"used", "events"}:
         _fail()
-    events = sorted(state["events"], key=lambda event: event["r"])
+    events = list(state["events"])
     return {
         "state": "audited",
         "stage": "audit",
